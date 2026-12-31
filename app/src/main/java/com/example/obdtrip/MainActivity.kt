@@ -24,16 +24,56 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-// Палітра в стилі темного HTML-дашборду
 private val BgDark = Color(0xFF0B0E14)
 private val CardBg = Color(0xFF151A23)
 private val CardBorder = Color(0xFF252C3A)
 private val TextPrimary = Color(0xFFF8FAFC)
 private val TextSecondary = Color(0xFF94A3B8)
 private val AccentGreen = Color(0xFF10B981)
+private val AccentAmber = Color(0xFFF59E0B)
 private val AccentRed = Color(0xFFEF4444)
 private val AccentBlue = Color(0xFF3B82F6)
 private val BtnSecondaryBg = Color(0xFF1E293B)
+
+enum class FuelMode {
+    AUTO,
+    GAS,
+    LPG
+}
+
+private fun FuelMode.label(): String = when (this) {
+    FuelMode.AUTO -> "AUTO"
+    FuelMode.GAS -> "БЕНЗ"
+    FuelMode.LPG -> "ГАЗ"
+}
+
+private fun Any.readDoubleProp(vararg names: String): Double? {
+    for (name in names) {
+        val prop = this::class.members.firstOrNull { it.name == name } ?: continue
+        val raw = runCatching { prop.call(this) }.getOrNull() ?: continue
+        when (raw) {
+            is Double -> return raw
+            is Float -> return raw.toDouble()
+            is Int -> return raw.toDouble()
+        }
+    }
+    return null
+}
+
+private fun Any.readFuelModeProp(vararg names: String): FuelMode? {
+    for (name in names) {
+        val prop = this::class.members.firstOrNull { it.name == name } ?: continue
+        val raw = runCatching { prop.call(this) }.getOrNull() ?: continue
+        if (raw is FuelMode) return raw
+        if (raw is String) {
+            when (raw.uppercase()) {
+                "LPG", "GAS_LPG", "ГАЗ" -> return FuelMode.LPG
+                "GAS", "PETROL", "БЕНЗ", "БЕНЗИН" -> return FuelMode.GAS
+            }
+        }
+    }
+    return null
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,7 +87,48 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.RequestMultiplePermissions()
             ) { scope.launch { obd.connect() } }
 
-            // Автоматично фарбуємо бейдж залежно від тексту статусу
+            var fuelSelection by remember { mutableStateOf(FuelMode.AUTO) }
+            var manualOverride by remember { mutableStateOf<FuelMode?>(null) }
+
+            // 1. Прямий сигнал з ObdManager (якщо додаси)
+            val directFuel: FuelMode? = remember(state) {
+                state.readFuelModeProp("detectedFuel", "activeFuel", "fuelType")
+            }
+
+            // 2. Запасний евристичний детектор по корекціях (дуже приблизно, для підказки)
+            val trimSum: Double? = remember(state) {
+                val stft = state.readDoubleProp("stft", "shortTermFuelTrim", "fuelTrimShort")
+                val ltft = state.readDoubleProp("ltft", "longTermFuelTrim", "fuelTrimLong")
+                if (stft != null || ltft != null) (stft ?: 0.0) + (ltft ?: 0.0) else null
+            }
+
+            val autoDetection = remember(directFuel, trimSum) {
+                when {
+                    directFuel != null -> Triple(directFuel, "ECU/PID", true)
+                    trimSum != null && trimSum > 8.0 -> Triple(FuelMode.LPG, "корекції > +8%", false)
+                    trimSum != null && trimSum < -8.0 -> Triple(FuelMode.GAS, "корекції < -8%", false)
+                    else -> Triple(FuelMode.GAS, "немає сигналу ГБО", false)
+                }
+            }
+
+            LaunchedEffect(directFuel, fuelSelection) {
+                if (fuelSelection == FuelMode.AUTO && directFuel != null) {
+                    manualOverride = null
+                }
+            }
+
+            val activeFuel: FuelMode = when {
+                manualOverride != null -> manualOverride!!
+                fuelSelection == FuelMode.AUTO -> autoDetection.first
+                else -> fuelSelection
+            }
+
+            val fuelFactor = if (activeFuel == FuelMode.LPG) 1.15 else 1.0
+            val avgDisplay = state.avgL100km * fuelFactor
+            val tripFuelDisplay = state.tripFuelLiters * fuelFactor
+            val instantL100Display = state.instantL100km * fuelFactor
+            val instantLphDisplay = state.instantLph * fuelFactor
+
             val isConnected = state.status.contains("Підключено", ignoreCase = true) ||
                 state.status.contains("Connected", ignoreCase = true) ||
                 state.status.contains("OK", ignoreCase = true)
@@ -59,54 +140,157 @@ class MainActivity : ComponentActivity() {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                        .padding(horizontal = 18.dp, vertical = 20.dp),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        // Верхній рядок: Заголовок + Бейдж статусу
+                        // Верхній рядок: статус OBD + режим
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "OBD TRIP",
-                                color = TextPrimary,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.SansSerif,
-                                letterSpacing = 1.5.sp
-                            )
-
                             val badgeColor = if (isConnected) AccentGreen else AccentRed
                             Surface(
                                 color = badgeColor.copy(alpha = 0.15f),
                                 shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f))
+                                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(8.dp)
+                                            .size(9.dp)
                                             .clip(CircleShape)
                                             .background(badgeColor)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(7.dp))
                                     Text(
                                         text = state.status,
                                         color = badgeColor,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.SansSerif
+                                    )
+                                }
+                            }
+
+                            val fuelColor = if (activeFuel == FuelMode.LPG) AccentAmber else AccentBlue
+                            Surface(
+                                color = fuelColor.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, fuelColor.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = if (fuelSelection == FuelMode.AUTO) "АВТО" else "РУЧНИЙ",
+                                    color = fuelColor,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = FontFamily.SansSerif,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Чіткий індикатор: НА ЧОМУ ЗАРАЗ ЇДЕШ
+                        val activeFuelColor = if (activeFuel == FuelMode.LPG) AccentAmber else AccentBlue
+                        val bannerTitle = when {
+                            fuelSelection == FuelMode.AUTO && autoDetection.third ->
+                                "ЇДЕШ НА ${activeFuel.label()} (АВТО)"
+                            fuelSelection == FuelMode.AUTO ->
+                                "ЇДЕШ НА ${activeFuel.label()} (ФОН / АВТО)"
+                            else ->
+                                "ЇДЕШ НА ${activeFuel.label()} (РУЧНИЙ)"
+                        }
+                        val bannerSub = if (fuelSelection == FuelMode.AUTO) {
+                            "Джерело: ${autoDetection.second}"
+                        } else {
+                            "Авто-перемикання вимкнене"
+                        }
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = activeFuelColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, activeFuelColor.copy(alpha = 0.55f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = bannerTitle,
+                                        color = activeFuelColor,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = FontFamily.SansSerif
+                                    )
+                                    Text(
+                                        text = bannerSub,
+                                        color = TextSecondary,
                                         fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFamily = FontFamily.SansSerif
+                                    )
+                                }
+                                Text(
+                                    text = if (activeFuel == FuelMode.LPG) "×1.15" else "×1.00",
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.SansSerif
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Перемикач AUTO / БЕНЗ / ГАЗ
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(FuelMode.AUTO, FuelMode.GAS, FuelMode.LPG).forEach { mode ->
+                                val selected = fuelSelection == mode
+                                val activeTint = when (mode) {
+                                    FuelMode.AUTO -> AccentGreen
+                                    FuelMode.GAS -> AccentBlue
+                                    FuelMode.LPG -> AccentAmber
+                                }
+                                Button(
+                                    onClick = {
+                                        fuelSelection = mode
+                                        manualOverride = if (mode == FuelMode.AUTO) null else mode
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (selected) activeTint else CardBg,
+                                        contentColor = if (selected) Color(0xFF0B0E14) else TextPrimary
+                                    ),
+                                    border = BorderStroke(1.dp, if (selected) activeTint else CardBorder)
+                                ) {
+                                    Text(
+                                        text = mode.label(),
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.ExtraBold,
                                         fontFamily = FontFamily.SansSerif
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(24.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
 
                         // Головна картка: Середня витрата
                         Surface(
@@ -118,42 +302,41 @@ class MainActivity : ComponentActivity() {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 32.dp, horizontal = 20.dp),
+                                    .padding(vertical = 26.dp, horizontal = 18.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
                                     text = "СЕРЕДНЯ ВИТРАТА",
                                     color = TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
                                     letterSpacing = 1.2.sp,
                                     fontFamily = FontFamily.SansSerif
                                 )
-                                Spacer(modifier = Modifier.height(8.dp))
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Row(verticalAlignment = Alignment.Bottom) {
                                     Text(
-                                        text = "%.1f".format(state.avgL100km),
+                                        text = "%.1f".format(avgDisplay),
                                         color = TextPrimary,
-                                        fontSize = 58.sp,
-                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 68.sp,
+                                        fontWeight = FontWeight.ExtraBold,
                                         fontFamily = FontFamily.SansSerif
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = "л/100 км",
                                         color = TextSecondary,
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         fontFamily = FontFamily.SansSerif,
-                                        modifier = Modifier.padding(bottom = 10.dp)
+                                        modifier = Modifier.padding(bottom = 12.dp)
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
 
-                        // Сітка 2x2: Пройдено та Витрачено
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -167,14 +350,13 @@ class MainActivity : ComponentActivity() {
                             MetricCard(
                                 modifier = Modifier.weight(1f),
                                 label = "ВИТРАЧЕНО",
-                                value = "%.2f".format(state.tripFuelLiters),
+                                value = "%.2f".format(tripFuelDisplay),
                                 unit = "л"
                             )
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        // Сітка 2x2: Миттєва та Швидкість/Обороти
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -182,9 +364,9 @@ class MainActivity : ComponentActivity() {
                             MetricCard(
                                 modifier = Modifier.weight(1f),
                                 label = "МИТТЄВА",
-                                value = "%.1f".format(state.instantL100km),
+                                value = "%.1f".format(instantL100Display),
                                 unit = "л/100",
-                                subValue = "${"%.2f".format(state.instantLph)} л/год"
+                                subValue = "${"%.2f".format(instantLphDisplay)} л/год"
                             )
                             MetricCard(
                                 modifier = Modifier.weight(1f),
@@ -196,10 +378,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Нижні кнопки під палець
+                    // Кнопки керування
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
                             onClick = {
@@ -216,15 +398,15 @@ class MainActivity : ComponentActivity() {
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp),
+                                .height(58.dp),
                             shape = RoundedCornerShape(16.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
                         ) {
                             Text(
                                 text = "Підключити",
                                 color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.SansSerif
                             )
                         }
@@ -237,7 +419,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = { obd.disconnect() },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(50.dp),
+                                    .height(54.dp),
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(containerColor = BtnSecondaryBg),
                                 border = BorderStroke(1.dp, CardBorder)
@@ -245,8 +427,8 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     text = "Стоп",
                                     color = TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.SansSerif
                                 )
                             }
@@ -255,7 +437,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = { obd.resetTrip() },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(50.dp),
+                                    .height(54.dp),
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.Transparent),
                                 border = BorderStroke(1.dp, CardBorder)
@@ -263,8 +445,8 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     text = "Скинути",
                                     color = TextSecondary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.SansSerif
                                 )
                             }
@@ -298,27 +480,28 @@ private fun MetricCard(
             Text(
                 text = label,
                 color = TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.sp,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
                 fontFamily = FontFamily.SansSerif
             )
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
                     text = value,
                     color = TextPrimary,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.ExtraBold,
                     fontFamily = FontFamily.SansSerif
                 )
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(5.dp))
                 Text(
                     text = unit,
                     color = TextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
                     fontFamily = FontFamily.SansSerif,
-                    modifier = Modifier.padding(bottom = 3.dp)
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
             }
             if (subValue != null) {
@@ -326,8 +509,8 @@ private fun MetricCard(
                 Text(
                     text = subValue,
                     color = AccentGreen,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.SansSerif
                 )
             }
